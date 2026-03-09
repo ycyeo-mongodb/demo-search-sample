@@ -156,9 +156,81 @@ async function batchGenerateEmbeddings(texts, batchSize = 100, delayMs = 100) {
   return results;
 }
 
+// ── Vector-Based Price Intent Detection ──
+// Pre-compute anchor embeddings for "cheapest" and "expensive" intents.
+// At search time, compare the query embedding against these anchors via cosine
+// similarity. This catches novel phrasings like "best bang for my buck" that
+// no keyword list would cover.
+
+const INTENT_ANCHORS = [
+  { label: 'cheapest',  type: 'cheapest',  phrases: ['I want the cheapest option, lowest price, budget-friendly, affordable, best deal, bargain'] },
+  { label: 'expensive', type: 'expensive', phrases: ['I want the most expensive premium luxury option, high-end, top rated, best quality'] },
+];
+
+let intentAnchorsReady = false;
+let intentAnchorsLoading = false;
+
+function cosineSimilarity(a, b) {
+  if (a.length !== b.length || a.length === 0) return 0;
+  let dot = 0, normA = 0, normB = 0;
+  for (let i = 0; i < a.length; i++) {
+    dot   += a[i] * b[i];
+    normA += a[i] * a[i];
+    normB += b[i] * b[i];
+  }
+  const denom = Math.sqrt(normA) * Math.sqrt(normB);
+  return denom === 0 ? 0 : dot / denom;
+}
+
+async function ensureIntentAnchors() {
+  if (intentAnchorsReady || intentAnchorsLoading || !VOYAGE_API_KEY) return;
+  intentAnchorsLoading = true;
+  try {
+    const texts = INTENT_ANCHORS.map(a => a.phrases[0]);
+    const embeddings = await generateEmbeddings(texts, 'query');
+    for (let i = 0; i < INTENT_ANCHORS.length; i++) {
+      INTENT_ANCHORS[i].embedding = embeddings[i];
+    }
+    intentAnchorsReady = true;
+    console.log('[INTENT] Anchor embeddings ready (cached permanently)');
+  } catch (e) {
+    console.error('[INTENT] Failed to generate anchor embeddings:', e);
+  }
+  intentAnchorsLoading = false;
+}
+
+/**
+ * Detect price intent by comparing the query embedding against pre-computed
+ * intent anchors. Returns null if no strong intent detected.
+ *
+ * @param {number[]} queryEmbedding — 1024-dim vector from Voyage AI
+ * @param {number}   threshold      — minimum cosine similarity (default 0.62)
+ */
+async function detectVectorPriceIntent(queryEmbedding, threshold = 0.62) {
+  await ensureIntentAnchors();
+  if (!intentAnchorsReady || queryEmbedding.length === 0) return null;
+
+  let best = null;
+  for (const anchor of INTENT_ANCHORS) {
+    if (!anchor.embedding || anchor.embedding.length === 0) continue;
+    const sim = cosineSimilarity(queryEmbedding, anchor.embedding);
+    if (sim >= threshold && (!best || sim > best.confidence)) {
+      best = { type: anchor.type, confidence: sim };
+    }
+  }
+
+  if (best) {
+    console.log(`[INTENT] Vector detected: ${best.type} (confidence: ${best.confidence.toFixed(3)})`);
+    return { ...best, method: 'vector' };
+  }
+  return null;
+}
+
 module.exports = {
   generateEmbeddings,
   generateQueryEmbedding,
   batchGenerateEmbeddings,
+  detectVectorPriceIntent,
+  cosineSimilarity,
   VOYAGE_MODEL,
 };
